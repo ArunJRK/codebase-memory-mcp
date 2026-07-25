@@ -65,6 +65,15 @@ static bool gate_path(const char *project_name, const char *suffix, char *out, s
     if (!cbm_mkdir_p(dir, 0700)) {
         return false;
     }
+#ifndef _WIN32
+    /* mkdir_p leaves an EXISTING directory's mode alone, so a locks/ created by
+     * an older build (0755) would stay world-readable forever — the hardening
+     * would only ever apply to fresh installs. Tighten in place. */
+    struct stat dst;
+    if (stat(dir, &dst) == 0 && (dst.st_mode & (S_IRWXG | S_IRWXO)) != 0) {
+        (void)chmod(dir, 0700);
+    }
+#endif
     int n = snprintf(out, out_size, "%s/%s%s", dir, project_name, suffix);
     return n > 0 && (size_t)n < out_size;
 }
