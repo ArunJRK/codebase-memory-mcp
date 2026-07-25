@@ -9,6 +9,7 @@
 #include "foundation/log.h"
 #include "foundation/platform.h"
 #include "foundation/str_util.h"
+#include "foundation/win_utf8.h" /* cbm_utf8_to_wide — no-op on POSIX */
 
 #include <errno.h>
 #include <stdint.h>
@@ -135,26 +136,48 @@ static void fold_path_stat(uint64_t *h, const char *root, const char *rel) {
     if (n <= 0 || (size_t)n >= sizeof(full)) {
         return;
     }
+    /* Never follow a symlink out of the repo: the indexer does not index
+     * through links either (discover.c), so folding a target's mtime would
+     * re-index on a change to a file that never enters the graph. It is also a
+     * hazard — a link into a hung mount would block here while the caller holds
+     * the index lock. Same POSIX/Windows split as discover.c and pass_pkgmap.c;
+     * lstat and S_ISLNK do not exist on Windows. */
+    int64_t sz = 0;
+    int64_t mt = 0;
+    int64_t mns = 0;
+#ifdef _WIN32
+    wchar_t *wpath = cbm_utf8_to_wide(full);
+    if (!wpath) {
+        return;
+    }
+    DWORD attr = GetFileAttributesW(wpath);
+    if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_REPARSE_POINT)) {
+        free(wpath); /* junction / symlink — out of scope, same as POSIX */
+        return;
+    }
+    struct _stat64 wst;
+    int ret = _wstat64(wpath, &wst);
+    free(wpath);
+    if (ret != 0) {
+        return; /* deleted / renamed-away: the porcelain text already moved */
+    }
+    sz = (int64_t)wst.st_size;
+    mt = (int64_t)wst.st_mtime;
+#else
     struct stat st;
-    /* lstat, not stat: never follow a symlink out of the repo. Matches the
-     * convention in discover.c / pass_pkgmap.c. Following would let a dirty
-     * symlink point at an arbitrary path — and a symlink into a hung mount
-     * would block this call while the caller holds the index lock. */
     if (lstat(full, &st) != 0) {
         return; /* deleted / renamed-away: the porcelain text already moved */
     }
     if (S_ISLNK(st.st_mode)) {
-        /* The link itself is the change surface; its target is out of scope. */
-        return;
+        return; /* the link itself is the change surface; its target is not */
     }
-    int64_t sz = (int64_t)st.st_size;
-    int64_t mt = (int64_t)st.st_mtime;
+    sz = (int64_t)st.st_size;
+    mt = (int64_t)st.st_mtime;
 #if defined(__APPLE__)
-    int64_t mns = (int64_t)st.st_mtimespec.tv_nsec;
-#elif defined(_WIN32)
-    int64_t mns = 0;
+    mns = (int64_t)st.st_mtimespec.tv_nsec;
 #else
-    int64_t mns = (int64_t)st.st_mtim.tv_nsec;
+    mns = (int64_t)st.st_mtim.tv_nsec;
+#endif
 #endif
     fnv_bytes(h, &sz, sizeof(sz));
     fnv_bytes(h, &mt, sizeof(mt));
@@ -292,8 +315,7 @@ int cbm_index_state_token(const char *root_path, char *out, size_t out_size, boo
     /* Truncating here can strip the closing quote, leaving an unterminated
      * string that makes the shell spew a parse error to the server's stderr on
      * every single poll. Skip the submodule probe instead. */
-    if (sublen > 0 && (size_t)sublen < sizeof(cmd) &&
-        hash_cmd_output(cmd, &sub_hash, &sub_empty)) {
+    if (sublen > 0 && (size_t)sublen < sizeof(cmd) && hash_cmd_output(cmd, &sub_hash, &sub_empty)) {
         fp_hash ^= sub_hash * FNV_PRIME;
         if (is_clean && !sub_empty) {
             *is_clean = false; /* parent looks pristine but a submodule is dirty */
@@ -418,8 +440,7 @@ cbm_index_gate_t *cbm_index_gate_try_acquire(const char *project_name, bool *bus
 #ifdef _WIN32
     /* dwShareMode 0: any second opener fails while we hold the handle —
      * the handle itself is the lock. Auto-released on process death. */
-    g->handle =
-        CreateFileA(path, GENERIC_WRITE, 0, NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    g->handle = CreateFileA(path, GENERIC_WRITE, 0, NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
     if (g->handle != INVALID_HANDLE_VALUE) {
         return g;
     }
