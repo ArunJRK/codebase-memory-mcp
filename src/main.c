@@ -17,6 +17,7 @@
 #include "mcp/mcp.h"
 #include "mcp/index_supervisor.h"
 #include "watcher/watcher.h"
+#include "watcher/index_gate.h"
 #include "pipeline/pipeline.h"
 #include "store/store.h"
 #include "cli/cli.h"
@@ -159,16 +160,42 @@ static void *http_thread(void *arg) {
 static int watcher_index_fn(const char *project_name, const char *root_path, void *user_data) {
     (void)user_data;
 
-    /* Skip indexing if shutdown is in progress */
+    /* Skip indexing if shutdown is in progress. BUSY (not OK) so the watcher
+     * keeps the change pending rather than treating it as indexed. */
     if (atomic_load(&g_shutdown)) {
-        return 0;
+        return CBM_WATCHER_INDEX_BUSY;
     }
 
-    /* Non-blocking: skip if another pipeline is already running.
-     * Watcher will retry on next poll cycle (5-60s). */
+    /* Non-blocking: skip if another pipeline is already running in THIS
+     * process. Watcher will retry on next poll cycle (5-60s). */
     if (!cbm_pipeline_try_lock()) {
         cbm_log_info("watcher.skip", "project", project_name, "reason", "pipeline_busy");
-        return 0;
+        return CBM_WATCHER_INDEX_BUSY;
+    }
+
+    /* Cross-process gate (#45): the in-process pipeline lock says nothing about
+     * the other agent sessions watching this same repo. Without this, every
+     * daemon runs its own full index of the same change concurrently. */
+    bool gate_busy = false;
+    cbm_index_gate_t *gate = cbm_index_gate_try_acquire(project_name, &gate_busy);
+    if (!gate && gate_busy) {
+        cbm_log_info("watcher.skip", "project", project_name, "reason", "peer_indexing");
+        cbm_pipeline_unlock();
+        return CBM_WATCHER_INDEX_BUSY;
+    }
+    /* gate == NULL && !gate_busy → gate unusable here; proceed ungated. */
+
+    /* Re-check freshness while holding the lock: a peer may have finished this
+     * exact state between the watcher's probe and our acquisition. */
+    char token[CBM_SZ_128];
+    if (cbm_index_state_token(root_path, token, sizeof(token), NULL) != 0) {
+        token[0] = '\0';
+    }
+    if (gate && token[0] && cbm_index_gate_is_fresh(project_name, token)) {
+        cbm_log_info("watcher.skip", "project", project_name, "reason", "peer_indexed");
+        cbm_index_gate_release(gate);
+        cbm_pipeline_unlock();
+        return CBM_WATCHER_INDEX_FRESH;
     }
 
     cbm_log_info("watcher.reindex", "project", project_name, "path", root_path);
@@ -184,22 +211,29 @@ static int watcher_index_fn(const char *project_name, const char *root_path, voi
         char *resp = cbm_mcp_index_run_supervised_path(root_path);
         if (resp) {
             free(resp);
+            cbm_index_gate_commit(gate, token);
             cbm_pipeline_unlock();
-            return 0;
+            return CBM_WATCHER_INDEX_OK;
         }
         /* resp == NULL → spawn-failure degrade → fall through to in-process. */
     }
 
     cbm_pipeline_t *p = cbm_pipeline_new(root_path, NULL, CBM_MODE_FULL);
     if (!p) {
+        cbm_index_gate_release(gate);
         cbm_pipeline_unlock();
         return CBM_NOT_FOUND;
     }
 
     int rc = cbm_pipeline_run(p);
     cbm_pipeline_free(p);
+    if (rc == 0) {
+        cbm_index_gate_commit(gate, token);
+    } else {
+        cbm_index_gate_release(gate);
+    }
     cbm_pipeline_unlock();
-    return rc;
+    return rc == 0 ? CBM_WATCHER_INDEX_OK : rc;
 }
 
 /* ── CLI mode ───────────────────────────────────────────────────── */

@@ -9,6 +9,8 @@
 #include "test_framework.h"
 #include "test_helpers.h"
 #include <watcher/watcher.h>
+#include <watcher/index_gate.h>
+#include <foundation/constants.h>
 #include <store/store.h>
 #include <errno.h>
 #include <string.h>
@@ -553,6 +555,340 @@ TEST(watcher_detects_dirty_worktree) {
     PASS();
 }
 
+/* ══════════════════════════════════════════════════════════════════
+ *  SUSTAINED-DIRTY RETRIGGER (#45)
+ * ══════════════════════════════════════════════════════════════════ */
+
+/* Scratch git repo + isolated CBM_CACHE_DIR (the index gate writes its
+ * lock/state files there). Returns false if setup failed. */
+typedef struct {
+    char rootdir[256];
+    char cachedir[256];
+    char saved_cache_dir[1024];
+    bool had_cache_dir;
+} dirty_fixture_t;
+
+static bool dirty_fixture_setup(dirty_fixture_t *f, const char *tag) {
+    snprintf(f->rootdir, sizeof(f->rootdir), "/tmp/cbm_wd_%s_root_XXXXXX", tag);
+    if (!cbm_mkdtemp(f->rootdir)) {
+        return false;
+    }
+    snprintf(f->cachedir, sizeof(f->cachedir), "/tmp/cbm_wd_%s_cache_XXXXXX", tag);
+    if (!cbm_mkdtemp(f->cachedir)) {
+        th_rmtree(f->rootdir);
+        return false;
+    }
+    f->had_cache_dir = cbm_safe_getenv("CBM_CACHE_DIR", f->saved_cache_dir,
+                                       sizeof(f->saved_cache_dir), NULL) != NULL;
+    cbm_setenv("CBM_CACHE_DIR", f->cachedir, 1);
+
+    if (wt_git(f->rootdir, "init -q") != 0) {
+        return false;
+    }
+    char p[300];
+    th_write_file(wt_path(p, sizeof(p), f->rootdir, "file.txt"), "hello\n");
+    wt_git(f->rootdir, "add file.txt");
+    wt_git(f->rootdir, "commit -q -m init");
+    return true;
+}
+
+static void dirty_fixture_teardown(dirty_fixture_t *f) {
+    if (f->had_cache_dir) {
+        cbm_setenv("CBM_CACHE_DIR", f->saved_cache_dir, 1);
+    } else {
+        cbm_unsetenv("CBM_CACHE_DIR");
+    }
+    th_rmtree(f->rootdir);
+    th_rmtree(f->cachedir);
+}
+
+/* #45: a working tree that STAYS dirty is not a repeating change. Before the
+ * state-token fix, check_changes() returned true on every poll for as long as
+ * any uncommitted edit existed, so the watcher launched a full re-index every
+ * 5-60s forever — the CPU storm users reported. Exactly one index must run. */
+TEST(watcher_sustained_dirty_indexes_once) {
+    dirty_fixture_t f;
+    if (!dirty_fixture_setup(&f, "sustain")) {
+        dirty_fixture_teardown(&f);
+        FAIL("fixture setup failed");
+    }
+
+    cbm_store_t *store = cbm_store_open_memory();
+    cbm_watcher_t *w = cbm_watcher_new(store, index_callback, NULL);
+    cbm_watcher_watch(w, "sustain-repo", f.rootdir);
+    index_call_count = 0;
+
+    cbm_watcher_poll_once(w); /* baseline (clean) */
+    ASSERT_EQ(index_call_count, 0);
+
+    /* One edit, left uncommitted for the rest of the test. */
+    {
+        char p[300];
+        th_append_file(wt_path(p, sizeof(p), f.rootdir, "file.txt"), "modified\n");
+    }
+
+    cbm_watcher_touch(w, "sustain-repo");
+    cbm_watcher_poll_once(w);
+    ASSERT_EQ(index_call_count, 1); /* the edit is a change → index once */
+
+    /* Ten more polls with the tree still dirty but UNCHANGED. */
+    for (int i = 0; i < 10; i++) {
+        cbm_watcher_touch(w, "sustain-repo");
+        cbm_watcher_poll_once(w);
+    }
+    ASSERT_EQ(index_call_count, 1); /* RED before the fix: 11 */
+
+    cbm_watcher_free(w);
+    cbm_store_close(store);
+    dirty_fixture_teardown(&f);
+    PASS();
+}
+
+/* The flip side of the fix: suppressing repeats must not suppress real edits.
+ * Each new edit to an already-dirty tree moves the token and re-indexes. */
+TEST(watcher_further_edits_retrigger) {
+    dirty_fixture_t f;
+    if (!dirty_fixture_setup(&f, "further")) {
+        dirty_fixture_teardown(&f);
+        FAIL("fixture setup failed");
+    }
+
+    cbm_store_t *store = cbm_store_open_memory();
+    cbm_watcher_t *w = cbm_watcher_new(store, index_callback, NULL);
+    cbm_watcher_watch(w, "further-repo", f.rootdir);
+    index_call_count = 0;
+
+    cbm_watcher_poll_once(w); /* baseline */
+
+    char p[300];
+    wt_path(p, sizeof(p), f.rootdir, "file.txt");
+    for (int i = 1; i <= 3; i++) {
+        th_append_file(p, "more\n");
+        cbm_watcher_touch(w, "further-repo");
+        cbm_watcher_poll_once(w);
+        ASSERT_EQ(index_call_count, i);
+        /* An idle poll between edits must add nothing. */
+        cbm_watcher_touch(w, "further-repo");
+        cbm_watcher_poll_once(w);
+        ASSERT_EQ(index_call_count, i);
+    }
+
+    /* A brand-new untracked file is a change even while others stay dirty. */
+    {
+        char q[300];
+        th_write_file(wt_path(q, sizeof(q), f.rootdir, "extra.go"), "package x\n");
+    }
+    cbm_watcher_touch(w, "further-repo");
+    cbm_watcher_poll_once(w);
+    ASSERT_EQ(index_call_count, 4);
+
+    cbm_watcher_free(w);
+    cbm_store_close(store);
+    dirty_fixture_teardown(&f);
+    PASS();
+}
+
+/* A BUSY result (peer process or in-process pipeline already indexing) must
+ * NOT advance the baseline — otherwise the change is swallowed and never
+ * indexed. The next poll has to retry it. */
+static int busy_then_ok_calls = 0;
+static int busy_then_ok_callback(const char *name, const char *path, void *ud) {
+    (void)name;
+    (void)path;
+    (void)ud;
+    busy_then_ok_calls++;
+    return busy_then_ok_calls == 1 ? CBM_WATCHER_INDEX_BUSY : CBM_WATCHER_INDEX_OK;
+}
+
+TEST(watcher_busy_result_retries_change) {
+    dirty_fixture_t f;
+    if (!dirty_fixture_setup(&f, "busy")) {
+        dirty_fixture_teardown(&f);
+        FAIL("fixture setup failed");
+    }
+
+    cbm_store_t *store = cbm_store_open_memory();
+    cbm_watcher_t *w = cbm_watcher_new(store, busy_then_ok_callback, NULL);
+    cbm_watcher_watch(w, "busy-repo", f.rootdir);
+    busy_then_ok_calls = 0;
+
+    cbm_watcher_poll_once(w); /* baseline */
+    {
+        char p[300];
+        th_append_file(wt_path(p, sizeof(p), f.rootdir, "file.txt"), "modified\n");
+    }
+
+    /* First attempt reports BUSY. */
+    cbm_watcher_touch(w, "busy-repo");
+    cbm_watcher_poll_once(w);
+    ASSERT_EQ(busy_then_ok_calls, 1);
+
+    /* The change is still pending → retried, and this time it succeeds. */
+    cbm_watcher_touch(w, "busy-repo");
+    cbm_watcher_poll_once(w);
+    ASSERT_EQ(busy_then_ok_calls, 2);
+
+    /* Now it IS indexed — no further attempts for the same state. */
+    cbm_watcher_touch(w, "busy-repo");
+    cbm_watcher_poll_once(w);
+    ASSERT_EQ(busy_then_ok_calls, 2);
+
+    cbm_watcher_free(w);
+    cbm_store_close(store);
+    dirty_fixture_teardown(&f);
+    PASS();
+}
+
+/* ══════════════════════════════════════════════════════════════════
+ *  INDEX GATE (#45)
+ * ══════════════════════════════════════════════════════════════════ */
+
+/* The token must be stable for an unchanged tree (that stability is what
+ * stops the retrigger storm) and must move for every kind of edit. */
+TEST(gate_token_stable_and_edit_sensitive) {
+    dirty_fixture_t f;
+    if (!dirty_fixture_setup(&f, "token")) {
+        dirty_fixture_teardown(&f);
+        FAIL("fixture setup failed");
+    }
+
+    char t1[CBM_SZ_128];
+    char t2[CBM_SZ_128];
+    ASSERT_EQ(cbm_index_state_token(f.rootdir, t1, sizeof(t1), NULL), 0);
+    ASSERT_TRUE(t1[0] != '\0');
+
+    /* Same state → identical token, however many times it is probed. */
+    ASSERT_EQ(cbm_index_state_token(f.rootdir, t2, sizeof(t2), NULL), 0);
+    ASSERT_STR_EQ(t1, t2);
+
+    /* Uncommitted edit → different token. */
+    char p[300];
+    th_append_file(wt_path(p, sizeof(p), f.rootdir, "file.txt"), "edit\n");
+    ASSERT_EQ(cbm_index_state_token(f.rootdir, t2, sizeof(t2), NULL), 0);
+    ASSERT_TRUE(strcmp(t1, t2) != 0);
+
+    /* ...and stable again once the edit stops changing. */
+    char t3[CBM_SZ_128];
+    ASSERT_EQ(cbm_index_state_token(f.rootdir, t3, sizeof(t3), NULL), 0);
+    ASSERT_STR_EQ(t2, t3);
+
+    /* Committing moves HEAD → different token again. */
+    wt_git(f.rootdir, "add -A");
+    wt_git(f.rootdir, "commit -q -m edit");
+    ASSERT_EQ(cbm_index_state_token(f.rootdir, t3, sizeof(t3), NULL), 0);
+    ASSERT_TRUE(strcmp(t2, t3) != 0);
+
+    /* is_clean drives the baseline rule: a pristine tree needs no startup
+     * index, a dirty one has unknown provenance and gets exactly one. */
+    bool clean = true;
+    char tc[CBM_SZ_128];
+    ASSERT_EQ(cbm_index_state_token(f.rootdir, tc, sizeof(tc), &clean), 0);
+    ASSERT_TRUE(clean); /* just committed above → pristine */
+    th_append_file(p, "dirty again\n");
+    ASSERT_EQ(cbm_index_state_token(f.rootdir, tc, sizeof(tc), &clean), 0);
+    ASSERT_FALSE(clean);
+
+    /* A non-git directory has no token. */
+    char nogit[256];
+    snprintf(nogit, sizeof(nogit), "/tmp/cbm_wd_nogit_XXXXXX");
+    if (cbm_mkdtemp(nogit)) {
+        char tn[CBM_SZ_128];
+        ASSERT_TRUE(cbm_index_state_token(nogit, tn, sizeof(tn), NULL) != 0);
+        ASSERT_TRUE(tn[0] == '\0');
+        th_rmtree(nogit);
+    }
+
+    dirty_fixture_teardown(&f);
+    PASS();
+}
+
+/* Only one holder at a time — this is what stops N daemons from indexing the
+ * same project concurrently. A second try must report busy, not error. */
+TEST(gate_lock_is_exclusive) {
+    dirty_fixture_t f;
+    if (!dirty_fixture_setup(&f, "lock")) {
+        dirty_fixture_teardown(&f);
+        FAIL("fixture setup failed");
+    }
+
+    bool busy = false;
+    cbm_index_gate_t *a = cbm_index_gate_try_acquire("lock-proj", &busy);
+    ASSERT_TRUE(a != NULL);
+    ASSERT_FALSE(busy);
+
+    /* NOTE: flock is per open-file-description, so a second acquire in THIS
+     * process still contends — the same exclusion a second process sees. */
+    cbm_index_gate_t *b = cbm_index_gate_try_acquire("lock-proj", &busy);
+    ASSERT_TRUE(b == NULL);
+    ASSERT_TRUE(busy); /* busy, NOT an unusable-gate error */
+
+    /* Released → acquirable again. */
+    cbm_index_gate_release(a);
+    busy = false;
+    cbm_index_gate_t *c = cbm_index_gate_try_acquire("lock-proj", &busy);
+    ASSERT_TRUE(c != NULL);
+    ASSERT_FALSE(busy);
+    cbm_index_gate_release(c);
+
+    /* A different project is an independent lock. */
+    cbm_index_gate_t *d = cbm_index_gate_try_acquire("lock-proj", &busy);
+    cbm_index_gate_t *e = cbm_index_gate_try_acquire("other-proj", &busy);
+    ASSERT_TRUE(d != NULL);
+    ASSERT_TRUE(e != NULL);
+    cbm_index_gate_release(d);
+    cbm_index_gate_release(e);
+
+    dirty_fixture_teardown(&f);
+    PASS();
+}
+
+/* commit() publishes the token so peers can skip; release() must not. */
+TEST(gate_freshness_roundtrip) {
+    dirty_fixture_t f;
+    if (!dirty_fixture_setup(&f, "fresh")) {
+        dirty_fixture_teardown(&f);
+        FAIL("fixture setup failed");
+    }
+
+    char token[CBM_SZ_128];
+    ASSERT_EQ(cbm_index_state_token(f.rootdir, token, sizeof(token), NULL), 0);
+
+    /* Nothing published yet. */
+    ASSERT_FALSE(cbm_index_gate_is_fresh("fresh-proj", token));
+
+    /* A released (failed/skipped) run publishes nothing — the next process
+     * must still do the work. */
+    bool busy = false;
+    cbm_index_gate_t *g = cbm_index_gate_try_acquire("fresh-proj", &busy);
+    ASSERT_TRUE(g != NULL);
+    cbm_index_gate_release(g);
+    ASSERT_FALSE(cbm_index_gate_is_fresh("fresh-proj", token));
+
+    /* A committed run publishes it. */
+    g = cbm_index_gate_try_acquire("fresh-proj", &busy);
+    ASSERT_TRUE(g != NULL);
+    cbm_index_gate_commit(g, token);
+    ASSERT_TRUE(cbm_index_gate_is_fresh("fresh-proj", token));
+
+    /* Freshness is per exact state: after an edit the stored token no longer
+     * matches, so the peer does index. */
+    char p[300];
+    th_append_file(wt_path(p, sizeof(p), f.rootdir, "file.txt"), "edit\n");
+    char token2[CBM_SZ_128];
+    ASSERT_EQ(cbm_index_state_token(f.rootdir, token2, sizeof(token2), NULL), 0);
+    ASSERT_FALSE(cbm_index_gate_is_fresh("fresh-proj", token2));
+
+    /* ...and per project. */
+    ASSERT_FALSE(cbm_index_gate_is_fresh("unrelated-proj", token));
+
+    /* Empty/NULL tokens are never fresh. */
+    ASSERT_FALSE(cbm_index_gate_is_fresh("fresh-proj", ""));
+    ASSERT_FALSE(cbm_index_gate_is_fresh("fresh-proj", NULL));
+
+    dirty_fixture_teardown(&f);
+    PASS();
+}
+
 TEST(watcher_detects_new_file) {
     /* Create a temporary git repo */
     char tmpdir[256];
@@ -893,8 +1229,11 @@ TEST(watcher_git_removed_no_crash) {
 }
 
 TEST(watcher_continued_dirty) {
-    /* If working tree stays dirty, each poll should re-trigger reindex.
-     * Port of repeated git sentinel detection behavior. */
+    /* CONTRACT CHANGE (#45): this test previously asserted that a tree which
+     * stays dirty re-triggers a reindex on EVERY poll — that was the CPU-storm
+     * bug, not a requirement. The contract is now: a dirty tree is indexed once
+     * per distinct state, and staying dirty is not a new state. Transitions
+     * (edit, commit) must still trigger, which is what the rest asserts. */
     char tmpdir[256];
     snprintf(tmpdir, sizeof(tmpdir), "/tmp/cbm_watcher_cont_XXXXXX");
     if (!cbm_mkdtemp(tmpdir))
@@ -932,19 +1271,18 @@ TEST(watcher_continued_dirty) {
     cbm_watcher_poll_once(w);
     ASSERT_EQ(index_call_count, 1);
 
-    /* Still dirty — should detect again */
+    /* Still dirty, nothing further changed — must NOT re-trigger. */
     cbm_watcher_touch(w, "cont-repo");
     cbm_watcher_poll_once(w);
-    ASSERT_EQ(index_call_count, 2);
+    ASSERT_EQ(index_call_count, 1);
 
-    /* Commit to clean up, then poll — should not trigger */
+    /* Committing moves HEAD and clears the worktree → a real transition. */
     wt_git(tmpdir, "add file.txt");
     wt_git(tmpdir, "commit -q -m clean");
 
-    /* HEAD changed → will trigger one more reindex */
     cbm_watcher_touch(w, "cont-repo");
     cbm_watcher_poll_once(w);
-    /* HEAD change from commit → reindex again (count = 3) */
+    ASSERT_EQ(index_call_count, 2);
 
     /* Now truly clean — no more reindexes */
     cbm_watcher_touch(w, "cont-repo");
@@ -1912,6 +2250,12 @@ SUITE(watcher) {
     /* Git change detection */
     RUN_TEST(watcher_detects_git_commit);
     RUN_TEST(watcher_detects_dirty_worktree);
+    RUN_TEST(watcher_sustained_dirty_indexes_once);
+    RUN_TEST(watcher_further_edits_retrigger);
+    RUN_TEST(watcher_busy_result_retries_change);
+    RUN_TEST(gate_token_stable_and_edit_sensitive);
+    RUN_TEST(gate_lock_is_exclusive);
+    RUN_TEST(gate_freshness_roundtrip);
     RUN_TEST(watcher_detects_new_file);
     RUN_TEST(watcher_no_change_no_reindex);
     RUN_TEST(watcher_multiple_projects);

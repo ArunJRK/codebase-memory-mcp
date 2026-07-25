@@ -46,6 +46,7 @@ enum {
 #include "git/git_context.h"
 #include "cli/cli.h"
 #include "watcher/watcher.h"
+#include "watcher/index_gate.h"
 #include "foundation/mem.h"
 #include "foundation/diagnostics.h"
 #include "foundation/platform.h"
@@ -5876,6 +5877,27 @@ static void *autoindex_thread(void *arg) {
 
     cbm_log_info("autoindex.start", "project", srv->session_project, "path", srv->session_root);
 
+    /* Cross-process gate (#45): every agent session opening the same repo starts
+     * its own auto-index. Let one do the work; the rest adopt the shared result
+     * and go straight to watching. */
+    char token[CBM_SZ_128];
+    if (cbm_index_state_token(srv->session_root, token, sizeof(token), NULL) != 0) {
+        token[0] = '\0';
+    }
+    bool gate_busy = false;
+    cbm_index_gate_t *gate = cbm_index_gate_try_acquire(srv->session_project, &gate_busy);
+    if (!gate && gate_busy) {
+        cbm_log_info("autoindex.skip", "reason", "peer_indexing", "project", srv->session_project);
+        register_watcher_if_enabled(srv);
+        return NULL;
+    }
+    if (gate && token[0] && cbm_index_gate_is_fresh(srv->session_project, token)) {
+        cbm_log_info("autoindex.skip", "reason", "peer_indexed", "project", srv->session_project);
+        cbm_index_gate_release(gate);
+        register_watcher_if_enabled(srv);
+        return NULL;
+    }
+
     /* #832: prefer the supervised worker subprocess. Indexing the whole session in
      * this long-lived server thread ratchets RSS (mimalloc v3 does not reclaim the
      * pages worker threads abandon at exit); running it in a child that exits hands
@@ -5886,6 +5908,7 @@ static void *autoindex_thread(void *arg) {
         if (resp) {
             free(resp);
             cbm_log_info("autoindex.done", "project", srv->session_project, "mode", "supervised");
+            cbm_index_gate_commit(gate, token);
             /* Register with watcher for ongoing change detection — gated on
              * auto_watch (#849), same as the in-process branch below. A bare
              * `if (srv->watcher)` would register even when the user set
@@ -5899,6 +5922,7 @@ static void *autoindex_thread(void *arg) {
     cbm_pipeline_t *p = cbm_pipeline_new(srv->session_root, NULL, CBM_MODE_FULL);
     if (!p) {
         cbm_log_warn("autoindex.err", "msg", "pipeline_create_failed");
+        cbm_index_gate_release(gate);
         return NULL;
     }
 
@@ -5912,9 +5936,11 @@ static void *autoindex_thread(void *arg) {
 
     if (rc == 0) {
         cbm_log_info("autoindex.done", "project", srv->session_project);
+        cbm_index_gate_commit(gate, token);
         register_watcher_if_enabled(srv);
     } else {
         cbm_log_warn("autoindex.err", "msg", "pipeline_run_failed");
+        cbm_index_gate_release(gate);
     }
     return NULL;
 }

@@ -22,7 +22,18 @@ typedef struct cbm_watcher cbm_watcher_t;
 
 /* ── Index callback ─────────────────────────────────────────────── */
 
-/* Called when file changes are detected. Return 0 on success, -1 on error.
+/* Result codes for cbm_index_fn. The watcher commits its change-detection
+ * baseline only for OK/FRESH — BUSY and errors leave the baseline untouched
+ * so the change is retried on a later poll instead of being swallowed. */
+enum {
+    CBM_WATCHER_INDEX_OK = 0,    /* indexed successfully */
+    CBM_WATCHER_INDEX_FRESH = 1, /* this exact repo state is already indexed
+                                    (by this or a peer process) — no work done */
+    CBM_WATCHER_INDEX_BUSY = 2,  /* another index run is in flight — retry */
+};
+
+/* Called when file changes are detected. Returns one of the
+ * CBM_WATCHER_INDEX_* codes above, or a negative value on error.
  * project_name: project identifier
  * root_path: absolute path to the repository root */
 typedef int (*cbm_index_fn)(const char *project_name, const char *root_path, void *user_data);

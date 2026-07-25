@@ -1,12 +1,16 @@
 /*
  * watcher.c — Git-based file change watcher.
  *
- * Strategy: git status + HEAD tracking (the most reliable approach).
+ * Strategy: state-token tracking (HEAD + working-tree fingerprint, see
+ * index_gate.h). A reindex fires only when the token CHANGES — a tree that
+ * merely *stays* dirty is not a change signal (#45: the old bare
+ * `git status != empty` check re-triggered a full reindex every poll for
+ * as long as any uncommitted change existed).
  * For non-git projects, the watcher skips polling (no fsnotify/dirmtime yet).
  *
- *
  * Per-project state tracks:
- *   - Last git HEAD hash (detects commits, checkout, pull)
+ *   - Last indexed state token (detects commits, checkout, pull, AND
+ *     working-tree deltas)
  *   - Last poll time + adaptive interval
  *   - Whether the project is a git repo
  *
@@ -15,6 +19,7 @@
  */
 #include <stdint.h>
 #include "watcher/watcher.h"
+#include "watcher/index_gate.h"
 #include "store/store.h"
 #include "foundation/constants.h"
 #include "foundation/log.h"
@@ -38,14 +43,15 @@
 typedef struct {
     char *project_name;
     char *root_path;
-    char last_head[CBM_SZ_64]; /* git HEAD hash */
-    bool is_git;               /* false → skip polling */
-    bool baseline_done;        /* true after first poll */
-    int missing_root_count;    /* consecutive polls where root was missing (ENOENT/ENOTDIR) */
-    uint64_t first_missing_ms; /* cbm_now_ms() of the streak's first miss (0 = no streak) */
-    int file_count;            /* approximate, for interval calc */
-    int interval_ms;           /* adaptive poll interval */
-    int64_t next_poll_ns;      /* next poll time (monotonic ns) */
+    char last_token[CBM_SZ_128]; /* state token of the last indexed state */
+    bool is_git;                 /* false → skip polling */
+    bool baseline_done;          /* true after first poll */
+    int missing_root_count;      /* consecutive polls where root was missing (ENOENT/ENOTDIR) */
+    uint64_t first_missing_ms;   /* cbm_now_ms() of the streak's first miss (0 = no streak) */
+    int file_count;              /* approximate, for interval calc */
+    int interval_ms;             /* adaptive poll interval */
+    int err_streak;              /* consecutive index_fn errors, for backoff */
+    int64_t next_poll_ns;        /* next poll time (monotonic ns) */
 } project_state_t;
 
 /* ── Watcher struct ─────────────────────────────────────────────── */
@@ -84,6 +90,10 @@ struct cbm_watcher {
 
 /* Sleep chunk for responsive shutdown (ms) */
 #define SLEEP_CHUNK_MS 500
+
+/* Max doubling applied to the poll interval after consecutive index failures
+ * (6 → up to 64x the adaptive interval, i.e. ~5 min at the 5s base). */
+#define ERR_BACKOFF_MAX_SHIFT 6
 
 /* ── Time helper ────────────────────────────────────────────────── */
 
@@ -130,84 +140,12 @@ static bool is_git_repo(const char *root_path) {
     return rc == 0;
 }
 
-static int git_head(const char *root_path, char *out, size_t out_size) {
-    char cmd[CBM_SZ_1K];
-    snprintf(cmd, sizeof(cmd), "git -C \"%s\" rev-parse HEAD 2>%s", root_path, WATCHER_NULDEV);
-    FILE *fp = cbm_popen(cmd, "r");
-    if (!fp) {
-        return CBM_NOT_FOUND;
+/* Current state token for a project (HEAD + working-tree fingerprint).
+ * Empty output means "could not determine" — never treated as a change. */
+static void git_state_token(const char *root_path, char *out, size_t out_size, bool *is_clean) {
+    if (cbm_index_state_token(root_path, out, out_size, is_clean) != 0) {
+        out[0] = '\0';
     }
-
-    if (fgets(out, (int)out_size, fp)) {
-        size_t len = strlen(out);
-        while (len > 0 && (out[len - SKIP_ONE] == '\n' || out[len - SKIP_ONE] == '\r')) {
-            out[--len] = '\0';
-        }
-        cbm_pclose(fp);
-        return 0;
-    }
-    cbm_pclose(fp);
-    return CBM_NOT_FOUND;
-}
-
-/* Returns true if working tree has changes (modified, untracked, etc.).
- * Also checks submodules via `git submodule foreach` to detect uncommitted
- * changes inside submodules that `git status` alone would not report. */
-static bool git_is_dirty(const char *root_path) {
-    char cmd[CBM_SZ_1K];
-    snprintf(cmd, sizeof(cmd),
-             "git --no-optional-locks -C \"%s\" status --porcelain "
-             "--untracked-files=normal 2>%s",
-             root_path, WATCHER_NULDEV);
-    FILE *fp = cbm_popen(cmd, "r");
-    if (!fp) {
-        return false;
-    }
-
-    char line[CBM_SZ_256];
-    bool dirty = false;
-    if (fgets(line, sizeof(line), fp)) {
-        size_t len = strlen(line);
-        while (len > 0 && (line[len - SKIP_ONE] == '\n' || line[len - SKIP_ONE] == '\r')) {
-            line[--len] = '\0';
-        }
-        if (len > 0) {
-            dirty = true;
-        }
-    }
-    cbm_pclose(fp);
-
-    if (dirty) {
-        return true;
-    }
-
-#if !defined(_WIN32)
-    /* Check submodules: uncommitted changes inside a submodule are invisible
-     * to the parent's git status. Use `git submodule foreach` as a portable
-     * fallback (Apple Git lacks --recurse-submodules). POSIX-only: foreach takes
-     * an inner shell command that cmd.exe cannot pass intact; the parent-repo
-     * status check above already covers the common (non-submodule) case. */
-    snprintf(cmd, sizeof(cmd),
-             "git --no-optional-locks -C '%s' submodule foreach --quiet --recursive "
-             "'git status --porcelain --untracked-files=normal 2>/dev/null' "
-             "2>/dev/null",
-             root_path);
-    fp = cbm_popen(cmd, "r");
-    if (!fp) {
-        return false;
-    }
-    if (fgets(line, sizeof(line), fp)) {
-        size_t len = strlen(line);
-        while (len > 0 && (line[len - SKIP_ONE] == '\n' || line[len - SKIP_ONE] == '\r')) {
-            line[--len] = '\0';
-        }
-        if (len > 0) {
-            dirty = true;
-        }
-    }
-    cbm_pclose(fp);
-#endif
-    return dirty;
 }
 
 /* Count tracked files via git ls-files */
@@ -482,7 +420,9 @@ int cbm_watcher_watch_count(cbm_watcher_t *w) {
 
 /* ── Single poll cycle ──────────────────────────────────────────── */
 
-/* Init baseline for a project: check if git, get HEAD, count files */
+/* Init baseline for a project: check if git, capture the state token, count files.
+ * The baseline poll never indexes — it records the state the cached DB is
+ * assumed to reflect, so only a LATER divergence from it is a change. */
 static void init_baseline(project_state_t *s) {
     struct stat st;
     if (stat(s->root_path, &st) != 0) {
@@ -496,7 +436,20 @@ static void init_baseline(project_state_t *s) {
     s->baseline_done = true;
 
     if (s->is_git) {
-        git_head(s->root_path, s->last_head, sizeof(s->last_head));
+        /* Adopt the current state as the baseline when we can justify it:
+         * a pristine tree at HEAD is the canonical state an index reflects,
+         * and a state file matching the current token is direct proof.
+         * Otherwise leave the baseline empty so the first real poll indexes
+         * exactly ONCE — uncommitted edits of unknown provenance may predate
+         * the cached DB. That run commits the token and the project quiets. */
+        char token[CBM_SZ_128];
+        bool clean = false;
+        git_state_token(s->root_path, token, sizeof(token), &clean);
+        if (token[0] && (clean || cbm_index_gate_is_fresh(s->project_name, token))) {
+            snprintf(s->last_token, sizeof(s->last_token), "%s", token);
+        } else {
+            s->last_token[0] = '\0';
+        }
         s->file_count = git_file_count(s->root_path);
         s->interval_ms = cbm_watcher_poll_interval_ms(s->file_count);
         cbm_log_info("watcher.baseline", "project", s->project_name, "strategy", "git", "files",
@@ -508,25 +461,26 @@ static void init_baseline(project_state_t *s) {
     s->next_poll_ns = now_ns() + ((int64_t)s->interval_ms * US_PER_MS);
 }
 
-/* Check if a project has changes. Returns true if reindex needed. */
-static bool check_changes(project_state_t *s) {
+/* Compute the current state token and report whether it differs from the last
+ * indexed one. The token folds HEAD together with a hash of the working-tree
+ * status, so a tree that merely STAYS dirty produces the same token and no
+ * reindex (#45) — only an actual edit moves it.
+ *
+ * Pure by contract: it never commits to s->last_token. The caller advances the
+ * baseline only after the index actually succeeds, so a failed or skipped run
+ * is retried on the next poll instead of being silently swallowed. */
+static bool check_changes(project_state_t *s, char *token_out, size_t token_size) {
+    token_out[0] = '\0';
     if (!s->is_git) {
         return false;
     }
-
-    /* Check HEAD movement */
-    char head[CBM_SZ_64] = {0};
-    if (git_head(s->root_path, head, sizeof(head)) == 0) {
-        if (s->last_head[0] != '\0' && strcmp(head, s->last_head) != 0) {
-            /* HEAD moved — commit, checkout, pull */
-            strncpy(s->last_head, head, sizeof(s->last_head) - 1);
-            return true;
-        }
-        strncpy(s->last_head, head, sizeof(s->last_head) - 1);
+    git_state_token(s->root_path, token_out, token_size, NULL);
+    if (token_out[0] == '\0') {
+        /* Probe failed (git error, transient lock, repo mid-rebase). Not a
+         * change signal — never reindex on an unreadable state. */
+        return false;
     }
-
-    /* Check working tree */
-    return git_is_dirty(s->root_path);
+    return strcmp(token_out, s->last_token) != 0;
 }
 
 /* Context for poll_once foreach callback */
@@ -625,8 +579,20 @@ static void poll_project(const char *key, void *val, void *ud) {
     }
 
     /* Check for changes */
-    bool changed = check_changes(s);
+    char token[CBM_SZ_128];
+    bool changed = check_changes(s, token, sizeof(token));
     if (!changed) {
+        s->next_poll_ns = ctx->now + ((int64_t)s->interval_ms * US_PER_MS);
+        return;
+    }
+
+    /* A peer process may have already indexed this exact state into the shared
+     * cache DB (#45: N agent sessions in one repo each ran their own full
+     * index of the same change). Adopt its result instead of repeating it. */
+    if (cbm_index_gate_is_fresh(s->project_name, token)) {
+        cbm_log_info("watcher.skip", "project", s->project_name, "reason", "peer_indexed");
+        snprintf(s->last_token, sizeof(s->last_token), "%s", token);
+        s->err_streak = 0;
         s->next_poll_ns = ctx->now + ((int64_t)s->interval_ms * US_PER_MS);
         return;
     }
@@ -635,15 +601,34 @@ static void poll_project(const char *key, void *val, void *ud) {
     cbm_log_info("watcher.changed", "project", s->project_name, "strategy", "git");
     if (ctx->w->index_fn) {
         int rc = ctx->w->index_fn(s->project_name, s->root_path, ctx->w->user_data);
-        if (rc == 0) {
-            ctx->reindexed++;
-            /* Update HEAD after successful reindex */
-            git_head(s->root_path, s->last_head, sizeof(s->last_head));
+        if (rc == CBM_WATCHER_INDEX_OK || rc == CBM_WATCHER_INDEX_FRESH) {
+            if (rc == CBM_WATCHER_INDEX_OK) {
+                ctx->reindexed++;
+            }
+            /* Commit the token we DETECTED, not a fresh probe: an edit landing
+             * mid-index must not be masked by the post-index state. Worst case
+             * we reindex once more; a change is never lost. */
+            snprintf(s->last_token, sizeof(s->last_token), "%s", token);
+            s->err_streak = 0;
             /* Refresh file count for interval */
             s->file_count = git_file_count(s->root_path);
             s->interval_ms = cbm_watcher_poll_interval_ms(s->file_count);
+        } else if (rc == CBM_WATCHER_INDEX_BUSY) {
+            /* Someone else is indexing right now. Leave the baseline alone so
+             * the change is retried, and do not count it as an error. */
+            s->next_poll_ns = ctx->now + ((int64_t)s->interval_ms * US_PER_MS);
+            return;
         } else {
-            cbm_log_warn("watcher.index.err", "project", s->project_name);
+            /* Back off exponentially on repeated failures so a permanently
+             * broken repo cannot pin a core at the base poll rate. */
+            if (s->err_streak < ERR_BACKOFF_MAX_SHIFT) {
+                s->err_streak++;
+            }
+            cbm_log_warn("watcher.index.err", "project", s->project_name, "streak",
+                         itoa_buf(s->err_streak));
+            int64_t backoff = (int64_t)s->interval_ms * US_PER_MS * (1LL << s->err_streak);
+            s->next_poll_ns = ctx->now + backoff;
+            return;
         }
     }
 
