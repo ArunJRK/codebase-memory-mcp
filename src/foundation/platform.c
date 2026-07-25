@@ -5,6 +5,7 @@
  */
 #include "platform.h"
 
+#include "foundation/compat.h" /* CBM_TLS */
 #include "foundation/constants.h"
 #include <fcntl.h>
 #include <stdint.h>
@@ -402,7 +403,14 @@ const char *cbm_app_local_dir(void) {
 /* ── Cache directory ────────────────────────── */
 
 const char *cbm_resolve_cache_dir(void) {
-    static char buf[CBM_SZ_1K];
+    /* CBM_TLS: the returned pointer aliases this buffer, and the buffer is
+     * rewritten on every call. With a process-wide static, the watcher thread
+     * (which calls this on every gate operation), the auto-index thread, the
+     * MCP request thread and the HTTP thread would tear each other's paths
+     * mid-read — yielding a lock or DB path built from two different cache
+     * dirs. Per-thread storage keeps the documented "valid until this thread
+     * calls again" contract true. Same convention as itoa_buf in watcher.c. */
+    static CBM_TLS char buf[CBM_SZ_1K];
     char tmp[CBM_SZ_256] = "";
     cbm_safe_getenv("CBM_CACHE_DIR", tmp, sizeof(tmp), NULL);
     if (tmp[0]) {

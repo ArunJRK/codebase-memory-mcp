@@ -18,11 +18,14 @@
 #include <sys/stat.h>
 
 #ifdef _WIN32
+#include <process.h> /* _getpid */
 #include <windows.h>
+#define cbm_getpid _getpid
 #else
 #include <fcntl.h>
 #include <sys/file.h>
 #include <unistd.h>
+#define cbm_getpid getpid
 #endif
 
 #if defined(_WIN32)
@@ -55,7 +58,11 @@ static bool gate_path(const char *project_name, const char *suffix, char *out, s
     }
     char dir[CBM_SZ_1K];
     snprintf(dir, sizeof(dir), "%s/locks", cache_dir);
-    if (!cbm_mkdir_p(dir, 0755)) {
+    /* 0700: these files are coordination state for THIS user's sessions only.
+     * The state file carries the repo's HEAD SHA, which other local accounts
+     * have no business reading, and a group/other-writable locks dir would let
+     * them plant symlinks or FIFOs on the well-known paths below. */
+    if (!cbm_mkdir_p(dir, 0700)) {
         return false;
     }
     int n = snprintf(out, out_size, "%s/%s%s", dir, project_name, suffix);
@@ -120,8 +127,16 @@ static void fold_path_stat(uint64_t *h, const char *root, const char *rel) {
         return;
     }
     struct stat st;
-    if (stat(full, &st) != 0) {
+    /* lstat, not stat: never follow a symlink out of the repo. Matches the
+     * convention in discover.c / pass_pkgmap.c. Following would let a dirty
+     * symlink point at an arbitrary path — and a symlink into a hung mount
+     * would block this call while the caller holds the index lock. */
+    if (lstat(full, &st) != 0) {
         return; /* deleted / renamed-away: the porcelain text already moved */
+    }
+    if (S_ISLNK(st.st_mode)) {
+        /* The link itself is the change surface; its target is out of scope. */
+        return;
     }
     int64_t sz = (int64_t)st.st_size;
     int64_t mt = (int64_t)st.st_mtime;
@@ -139,14 +154,29 @@ static void fold_path_stat(uint64_t *h, const char *root, const char *rel) {
 
 /* Hash `git status --porcelain -z`: the raw record text plus a stat of every
  * listed path. NUL-terminated (-z) output needs no quote/escape parsing.
- * Each record is "XY <path>"; a rename adds a second NUL-terminated field
- * (the old path), which stats away harmlessly. */
+ *
+ * Record layout: "XY <path>\0". A rename/copy (status R or C) is followed by a
+ * SECOND field holding the old path with NO "XY " prefix:
+ *     "R  new.txt\0old.txt\0"
+ * That bare field must not be parsed as a record — stripping three characters
+ * from it would stat an unrelated file (or the parent directory). It is also
+ * not worth stat-ing: the old path no longer exists, and the rename is already
+ * visible in the record text that gets hashed. */
 static bool hash_worktree_state(const char *root_path, uint64_t *hash, bool *is_clean) {
     char cmd[CBM_SZ_1K];
-    snprintf(cmd, sizeof(cmd),
-             "git --no-optional-locks -C \"%s\" status --porcelain -z "
-             "--untracked-files=normal 2>%s",
-             root_path, GATE_NULDEV);
+    int cmdlen = snprintf(cmd, sizeof(cmd),
+                          "git --no-optional-locks -C \"%s\" status --porcelain -z "
+                          "--untracked-files=normal 2>%s",
+                          root_path, GATE_NULDEV);
+    /* Truncation must fail closed. A deep repo path can cut the tail of this
+     * command, and some cuts still EXIT 0 with different semantics — dropping
+     * `-z` yields newline-separated output, the NUL walk then finds no records,
+     * no per-file stat is folded, and the fingerprint silently degrades to the
+     * text-only form that misses repeated edits (i.e. #45 comes back). */
+    if (cmdlen <= 0 || (size_t)cmdlen >= sizeof(cmd)) {
+        cbm_log_warn("gate.cmd_truncated", "path", root_path);
+        return false;
+    }
     FILE *fp = cbm_popen(cmd, "r");
     if (!fp) {
         return false;
@@ -186,6 +216,10 @@ static bool hash_worktree_state(const char *root_path, uint64_t *hash, bool *is_
             fold_path_stat(&h, root_path, rec + 3);
         }
         i += rlen + 1;
+        /* Rename/copy: skip the trailing bare old-path field (see above). */
+        if (rlen > 0 && (rec[0] == 'R' || rec[0] == 'C') && i < len) {
+            i += strlen(buf + i) + 1;
+        }
     }
 
     free(buf);
@@ -241,12 +275,16 @@ int cbm_index_state_token(const char *root_path, char *out, size_t out_size, boo
      * POSIX-only, same rationale as the watcher's original check. */
     uint64_t sub_hash = 0;
     bool sub_empty = true;
-    snprintf(cmd, sizeof(cmd),
-             "git --no-optional-locks -C '%s' submodule foreach --quiet --recursive "
-             "'git status --porcelain --untracked-files=normal 2>/dev/null' "
-             "2>/dev/null",
-             root_path);
-    if (hash_cmd_output(cmd, &sub_hash, &sub_empty)) {
+    int sublen = snprintf(cmd, sizeof(cmd),
+                          "git --no-optional-locks -C '%s' submodule foreach --quiet --recursive "
+                          "'git status --porcelain --untracked-files=normal 2>/dev/null' "
+                          "2>/dev/null",
+                          root_path);
+    /* Truncating here can strip the closing quote, leaving an unterminated
+     * string that makes the shell spew a parse error to the server's stderr on
+     * every single poll. Skip the submodule probe instead. */
+    if (sublen > 0 && (size_t)sublen < sizeof(cmd) &&
+        hash_cmd_output(cmd, &sub_hash, &sub_empty)) {
         fp_hash ^= sub_hash * FNV_PRIME;
         if (is_clean && !sub_empty) {
             *is_clean = false; /* parent looks pristine but a submodule is dirty */
@@ -268,10 +306,29 @@ bool cbm_index_gate_is_fresh(const char *project_name, const char *token) {
     if (!gate_path(project_name, ".state", path, sizeof(path))) {
         return false;
     }
+#ifndef _WIN32
+    /* O_NOFOLLOW|O_NONBLOCK: a symlink or FIFO planted at this well-known path
+     * must not redirect the read or block the poll thread forever. */
+    int rfd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (rfd < 0) {
+        return false;
+    }
+    struct stat rst;
+    if (fstat(rfd, &rst) != 0 || !S_ISREG(rst.st_mode)) {
+        (void)close(rfd);
+        return false; /* only a regular file is valid state */
+    }
+    FILE *f = fdopen(rfd, "rb");
+    if (!f) {
+        (void)close(rfd);
+        return false;
+    }
+#else
     FILE *f = cbm_fopen(path, "rb");
     if (!f) {
         return false;
     }
+#endif
     char stored[CBM_SZ_256] = {0};
     size_t n = fread(stored, 1, sizeof(stored) - 1, f);
     (void)fclose(f);
@@ -289,14 +346,32 @@ static void gate_write_state(const char *project_name, const char *token) {
     if (!gate_path(project_name, ".state", path, sizeof(path))) {
         return;
     }
-    int n = snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+    /* PID-suffixed temp name: a fixed "<project>.state.tmp" is a predictable
+     * target an attacker can pre-plant as a symlink (arbitrary file overwrite)
+     * or a FIFO (blocks the writer forever). */
+    int n = snprintf(tmp, sizeof(tmp), "%s.tmp.%ld", path, (long)cbm_getpid());
     if (n <= 0 || (size_t)n >= sizeof(tmp)) {
         return;
     }
+#ifndef _WIN32
+    /* O_NOFOLLOW|O_EXCL: refuse to write through a symlink or reuse a planted
+     * file. cbm_fopen cannot express these, so open() directly here. */
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd < 0) {
+        return;
+    }
+    FILE *f = fdopen(fd, "wb");
+    if (!f) {
+        (void)close(fd);
+        (void)cbm_unlink(tmp);
+        return;
+    }
+#else
     FILE *f = cbm_fopen(tmp, "wb");
     if (!f) {
         return;
     }
+#endif
     size_t len = strlen(token);
     bool ok = fwrite(token, 1, len, f) == len;
     ok = (fclose(f) == 0) && ok;
@@ -345,7 +420,9 @@ cbm_index_gate_t *cbm_index_gate_try_acquire(const char *project_name, bool *bus
     free(g);
     return NULL;
 #else
-    g->fd = open(path, O_CREAT | O_RDWR | O_CLOEXEC, 0644);
+    /* O_NOFOLLOW so a planted symlink cannot redirect the lock (and the empty
+     * file we create) to an arbitrary path. 0600 to match the locks dir. */
+    g->fd = open(path, O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0600);
     if (g->fd < 0) {
         free(g);
         return NULL;
@@ -375,6 +452,27 @@ void cbm_index_gate_release(cbm_index_gate_t *g) {
     (void)close(g->fd);
 #endif
     free(g);
+}
+
+void cbm_index_gate_forget(const char *project_name) {
+    char path[CBM_SZ_1K];
+    if (!gate_path(project_name, ".state", path, sizeof(path))) {
+        return;
+    }
+    /* Take the lock first where we can: an indexing peer commits its token on
+     * completion, which would resurrect the state we are deleting. Holding the
+     * lock closes that window. If a peer holds it we unlink anyway — the DB is
+     * going regardless, and a stale marker is worse than a redundant index. */
+    bool busy = false;
+    cbm_index_gate_t *g = cbm_index_gate_try_acquire(project_name, &busy);
+    (void)cbm_unlink(path);
+    if (g) {
+        cbm_index_gate_release(g);
+    } else if (busy) {
+        cbm_log_warn("gate.forget.peer_active", "project", project_name);
+    }
+    /* The .lock file itself is intentionally left: a peer may hold it right
+     * now, and an empty lockfile carries no staleness of its own. */
 }
 
 void cbm_index_gate_commit(cbm_index_gate_t *g, const char *token) {

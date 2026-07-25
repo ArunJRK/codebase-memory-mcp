@@ -4297,7 +4297,7 @@ static int idx832_supervised_route_check(const char *repo_dir) {
     cbm_setenv("CBM_INDEX_WORKER_TIMEOUT_S", "30", 1);
 
     int spawns_before = cbm_index_supervisor_spawn_count();
-    char *resp = cbm_mcp_index_run_supervised_path(repo_dir);
+    char *resp = cbm_mcp_index_run_supervised_path(repo_dir, NULL);
     int spawns_after = cbm_index_supervisor_spawn_count();
 
     if (spawns_after == spawns_before) {
@@ -4448,7 +4448,7 @@ static int idxpar_recovery_check(const char *repo_dir) {
     cbm_setenv("CBM_TEST_CRASH_ON", "idxpar_crasher", 1);
 
     int st_before = cbm_index_supervisor_spawn_st_count();
-    char *resp = cbm_mcp_index_run_supervised_path(repo_dir);
+    char *resp = cbm_mcp_index_run_supervised_path(repo_dir, NULL);
     int st_after = cbm_index_supervisor_spawn_st_count();
     cbm_unsetenv("CBM_TEST_CRASH_ON");
 

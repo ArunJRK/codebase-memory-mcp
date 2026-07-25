@@ -295,6 +295,10 @@ static void delete_cached_project_db(const char *project_name) {
     (void)cbm_unlink(path);
     (void)cbm_unlink(wal);
     (void)cbm_unlink(shm);
+    /* The gate's state token describes the REPO, not the cache. Left behind, it
+     * would still read "fresh" against the DB we just deleted and every session
+     * would skip re-indexing this project. */
+    cbm_index_gate_forget(project_name);
 }
 
 /* Hash table foreach callback to free state entries */

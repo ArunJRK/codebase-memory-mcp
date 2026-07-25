@@ -2213,6 +2213,9 @@ static char *handle_delete_project(cbm_mcp_server_t *srv, const char *args) {
         int rc = cbm_unlink(path);
         (void)cbm_unlink(wal);
         (void)cbm_unlink(shm);
+        /* Drop the gate's indexed-state marker too — otherwise the next session
+         * sees "fresh" for a DB that no longer exists and never re-indexes. */
+        cbm_index_gate_forget(name);
         if (rc == 0) {
             status = "deleted";
         } else {
@@ -3643,7 +3646,15 @@ static bool supervisor_append_quarantine(const char *path, const char *rel, cons
  *   - a contained-failure response only if even that cannot produce a clean run.
  * Returns NULL only when the worker could not be spawned at all, so the caller
  * degrades to the in-process path. */
-static char *index_run_supervised(cbm_mcp_server_t *srv, const char *args) {
+static char *index_run_supervised(cbm_mcp_server_t *srv, const char *args, bool *ok) {
+    /* `ok` reports whether the DB was actually written. The return value cannot
+     * carry that: a crashed or hung worker still yields a NON-NULL response (an
+     * isError envelope from build_worker_failure_response), so `resp != NULL`
+     * means "there is something to report", not "the index succeeded". Callers
+     * that persist an indexed-state marker MUST gate on ok, not on the pointer. */
+    if (ok) {
+        *ok = false;
+    }
     supervisor_invalidate_store(srv);
 
     /* First attempt: normal parallel run. */
@@ -3665,6 +3676,9 @@ static char *index_run_supervised(cbm_mcp_server_t *srv, const char *args) {
         wr.response = NULL;
         cbm_index_worker_result_free(&wr);
         supervisor_invalidate_store(srv);
+        if (ok && resp) {
+            *ok = true;
+        }
         return resp;
     }
 
@@ -3810,8 +3824,13 @@ static char *index_run_supervised(cbm_mcp_server_t *srv, const char *args) {
     supervisor_invalidate_store(srv);
 
     if (resp) {
+        /* A recovery run wrote the DB (some files quarantined). Indexed. */
+        if (ok) {
+            *ok = true;
+        }
         return resp;
     }
+    /* Nothing was written — every attempt crashed or hung. Non-NULL, but NOT ok. */
     return build_worker_failure_response(args, last_outcome);
 }
 
@@ -3819,7 +3838,10 @@ static char *index_run_supervised(cbm_mcp_server_t *srv, const char *args) {
  * run it through index_run_supervised. Shared by the session auto-index (srv
  * present → its cached store is invalidated) and the watcher re-index (srv NULL).
  * Returns the worker's response string (caller frees) or NULL to degrade. */
-static char *index_run_supervised_path(cbm_mcp_server_t *srv, const char *root_path) {
+static char *index_run_supervised_path(cbm_mcp_server_t *srv, const char *root_path, bool *ok) {
+    if (ok) {
+        *ok = false;
+    }
     if (!root_path || !root_path[0]) {
         return NULL;
     }
@@ -3832,15 +3854,15 @@ static char *index_run_supervised_path(cbm_mcp_server_t *srv, const char *root_p
     if (!args) {
         return NULL;
     }
-    char *resp = index_run_supervised(srv, args);
+    char *resp = index_run_supervised(srv, args, ok);
     free(args);
     return resp;
 }
 
 /* Public entry (see mcp.h): the watcher re-index in main.c has no MCP server, so
  * it reaches the supervised runner through this srv-less wrapper. */
-char *cbm_mcp_index_run_supervised_path(const char *root_path) {
-    return index_run_supervised_path(NULL, root_path);
+char *cbm_mcp_index_run_supervised_path(const char *root_path, bool *ok) {
+    return index_run_supervised_path(NULL, root_path, ok);
 }
 
 bool cbm_path_within_root(const char *root_path, const char *abs_path); /* defined below */
@@ -3850,7 +3872,9 @@ static char *handle_index_repository(cbm_mcp_server_t *srv, const char *args) {
      * unless this process IS the worker or the kill switch (CBM_INDEX_SUPERVISOR=0)
      * is set. On spawn failure, fall through to the in-process path (degrade). */
     if (cbm_index_supervisor_should_wrap()) {
-        char *supervised = index_run_supervised(srv, args);
+        /* Tool path: the response (success or isError) goes straight back to the
+         * caller and nothing persists an indexed marker, so ok is not needed. */
+        char *supervised = index_run_supervised(srv, args, NULL);
         if (supervised) {
             return supervised;
         }
@@ -5880,16 +5904,19 @@ static void *autoindex_thread(void *arg) {
     /* Cross-process gate (#45): every agent session opening the same repo starts
      * its own auto-index. Let one do the work; the rest adopt the shared result
      * and go straight to watching. */
-    char token[CBM_SZ_128];
-    if (cbm_index_state_token(srv->session_root, token, sizeof(token), NULL) != 0) {
-        token[0] = '\0';
-    }
     bool gate_busy = false;
     cbm_index_gate_t *gate = cbm_index_gate_try_acquire(srv->session_project, &gate_busy);
     if (!gate && gate_busy) {
         cbm_log_info("autoindex.skip", "reason", "peer_indexing", "project", srv->session_project);
         register_watcher_if_enabled(srv);
         return NULL;
+    }
+    /* Probe UNDER the lock (same discipline as watcher_index_fn in main.c): a
+     * token taken before acquiring could describe a state the tree has already
+     * left, and we would publish it for work we never did. */
+    char token[CBM_SZ_128];
+    if (cbm_index_state_token(srv->session_root, token, sizeof(token), NULL) != 0) {
+        token[0] = '\0';
     }
     if (gate && token[0] && cbm_index_gate_is_fresh(srv->session_project, token)) {
         cbm_log_info("autoindex.skip", "reason", "peer_indexed", "project", srv->session_project);
@@ -5904,9 +5931,18 @@ static void *autoindex_thread(void *arg) {
      * 100% of that memory back to the OS every cycle. Degrade to the in-process
      * pipeline below when the supervisor is off (kill switch) or the spawn fails. */
     if (cbm_index_supervisor_should_wrap()) {
-        char *resp = index_run_supervised_path(srv, srv->session_root);
+        bool indexed = false;
+        char *resp = index_run_supervised_path(srv, srv->session_root, &indexed);
         if (resp) {
             free(resp);
+            if (!indexed) {
+                /* Crashed/hung worker returns a non-NULL isError envelope; the DB
+                 * was never written, so the token must NOT be published. */
+                cbm_log_warn("autoindex.err", "msg", "supervised_worker_failed");
+                cbm_index_gate_release(gate);
+                register_watcher_if_enabled(srv);
+                return NULL;
+            }
             cbm_log_info("autoindex.done", "project", srv->session_project, "mode", "supervised");
             cbm_index_gate_commit(gate, token);
             /* Register with watcher for ongoing change detection — gated on

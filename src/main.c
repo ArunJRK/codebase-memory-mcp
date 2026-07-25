@@ -208,12 +208,21 @@ static int watcher_index_fn(const char *project_name, const char *root_path, voi
      * Degrade to the in-process pipeline when the supervisor is off (kill switch)
      * or the spawn fails. */
     if (cbm_index_supervisor_should_wrap()) {
-        char *resp = cbm_mcp_index_run_supervised_path(root_path);
+        bool indexed = false;
+        char *resp = cbm_mcp_index_run_supervised_path(root_path, &indexed);
         if (resp) {
             free(resp);
-            cbm_index_gate_commit(gate, token);
+            /* Gate on `indexed`, NOT on resp: a crashed or hung worker still
+             * returns an isError envelope. Publishing the token for a run that
+             * wrote nothing would make every peer skip this state forever. */
+            if (indexed) {
+                cbm_index_gate_commit(gate, token);
+                cbm_pipeline_unlock();
+                return CBM_WATCHER_INDEX_OK;
+            }
+            cbm_index_gate_release(gate);
             cbm_pipeline_unlock();
-            return CBM_WATCHER_INDEX_OK;
+            return CBM_NOT_FOUND; /* error → watcher keeps the change pending */
         }
         /* resp == NULL → spawn-failure degrade → fall through to in-process. */
     }
@@ -233,7 +242,14 @@ static int watcher_index_fn(const char *project_name, const char *root_path, voi
         cbm_index_gate_release(gate);
     }
     cbm_pipeline_unlock();
-    return rc == 0 ? CBM_WATCHER_INDEX_OK : rc;
+    if (rc == 0) {
+        return CBM_WATCHER_INDEX_OK;
+    }
+    /* Clamp into the callback's namespace. A raw pipeline code must never be
+     * passed through: today they are all 0 or negative, but a future positive
+     * code would alias FRESH (baseline committed, change swallowed) or BUSY
+     * (retried forever with no backoff) — the exact failures this fix removes. */
+    return rc < 0 ? rc : CBM_NOT_FOUND;
 }
 
 /* ── CLI mode ───────────────────────────────────────────────────── */
@@ -856,9 +872,14 @@ int main(int argc, char **argv) {
         cbm_watcher_stop(g_watcher);
         cbm_thread_join(&watcher_tid);
     }
+    /* Free the server BEFORE the watcher: cbm_mcp_server_free joins the
+     * auto-index thread, and that thread ends by calling
+     * register_watcher_if_enabled() -> cbm_watcher_watch(srv->watcher, ...).
+     * Freeing the watcher first would let a still-running auto-index lock and
+     * mutate freed memory. */
+    cbm_mcp_server_free(g_server);
     cbm_watcher_free(g_watcher);
     cbm_store_close(watch_store);
-    cbm_mcp_server_free(g_server);
     cbm_config_close(runtime_config);
 
     g_watcher = NULL;

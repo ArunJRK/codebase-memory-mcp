@@ -802,6 +802,85 @@ TEST(gate_token_stable_and_edit_sensitive) {
     PASS();
 }
 
+/* A rename emits TWO fields: "R  <new>\0<old>\0". The old-path field is bare —
+ * no "XY " prefix — so parsing it as a record and stripping 3 bytes stats a
+ * DIFFERENT, possibly existing file, aliasing the token to it. Regression for
+ * that: with a rename staged, touching the aliased file must not move the
+ * token, and the token must stay stable across probes. */
+TEST(gate_rename_does_not_alias_unrelated_file) {
+    dirty_fixture_t f;
+    if (!dirty_fixture_setup(&f, "rename")) {
+        dirty_fixture_teardown(&f);
+        FAIL("fixture setup failed");
+    }
+
+    /* Commit two files: "aaa.c" and the decoy at aaa.c-minus-3-chars. */
+    char p[300];
+    th_write_file(wt_path(p, sizeof(p), f.rootdir, "aaa.c"), "int a;\n");
+    th_write_file(wt_path(p, sizeof(p), f.rootdir, ".c"), "decoy\n");
+    wt_git(f.rootdir, "add -A");
+    wt_git(f.rootdir, "commit -q -m two");
+
+    /* Stage a rename → porcelain -z emits "R  bbb.c\0aaa.c\0". */
+    wt_git(f.rootdir, "mv aaa.c bbb.c");
+
+    char t1[CBM_SZ_128];
+    char t2[CBM_SZ_128];
+    ASSERT_EQ(cbm_index_state_token(f.rootdir, t1, sizeof(t1), NULL), 0);
+    ASSERT_EQ(cbm_index_state_token(f.rootdir, t2, sizeof(t2), NULL), 0);
+    ASSERT_STR_EQ(t1, t2); /* stable across probes */
+
+    /* Touch the decoy. It is committed and clean, so git does not list it and
+     * it must not participate in the token at all. */
+    th_write_file(wt_path(p, sizeof(p), f.rootdir, ".c"), "decoy\n");
+    ASSERT_EQ(cbm_index_state_token(f.rootdir, t2, sizeof(t2), NULL), 0);
+    ASSERT_STR_EQ(t1, t2); /* RED before the fix: the decoy moved the token */
+
+    /* The renamed file itself is still tracked properly: editing it moves it. */
+    th_append_file(wt_path(p, sizeof(p), f.rootdir, "bbb.c"), "int b;\n");
+    ASSERT_EQ(cbm_index_state_token(f.rootdir, t2, sizeof(t2), NULL), 0);
+    ASSERT_TRUE(strcmp(t1, t2) != 0);
+
+    dirty_fixture_teardown(&f);
+    PASS();
+}
+
+/* The state file asserts "this repo state is in the cache DB". Deleting the DB
+ * must retract it, or the next session reads "fresh" against a DB that no
+ * longer exists and never re-indexes the project. */
+TEST(gate_forget_retracts_freshness) {
+    dirty_fixture_t f;
+    if (!dirty_fixture_setup(&f, "forget")) {
+        dirty_fixture_teardown(&f);
+        FAIL("fixture setup failed");
+    }
+
+    char token[CBM_SZ_128];
+    ASSERT_EQ(cbm_index_state_token(f.rootdir, token, sizeof(token), NULL), 0);
+
+    bool busy = false;
+    cbm_index_gate_t *g = cbm_index_gate_try_acquire("forget-proj", &busy);
+    ASSERT_TRUE(g != NULL);
+    cbm_index_gate_commit(g, token);
+    ASSERT_TRUE(cbm_index_gate_is_fresh("forget-proj", token));
+
+    cbm_index_gate_forget("forget-proj");
+    ASSERT_FALSE(cbm_index_gate_is_fresh("forget-proj", token));
+
+    /* Idempotent, and safe on a project that never had state. */
+    cbm_index_gate_forget("forget-proj");
+    cbm_index_gate_forget("never-existed");
+    ASSERT_FALSE(cbm_index_gate_is_fresh("forget-proj", token));
+
+    /* The gate is still usable afterwards. */
+    g = cbm_index_gate_try_acquire("forget-proj", &busy);
+    ASSERT_TRUE(g != NULL);
+    cbm_index_gate_release(g);
+
+    dirty_fixture_teardown(&f);
+    PASS();
+}
+
 /* Only one holder at a time — this is what stops N daemons from indexing the
  * same project concurrently. A second try must report busy, not error. */
 TEST(gate_lock_is_exclusive) {
@@ -2254,6 +2333,8 @@ SUITE(watcher) {
     RUN_TEST(watcher_further_edits_retrigger);
     RUN_TEST(watcher_busy_result_retries_change);
     RUN_TEST(gate_token_stable_and_edit_sensitive);
+    RUN_TEST(gate_rename_does_not_alias_unrelated_file);
+    RUN_TEST(gate_forget_retracts_freshness);
     RUN_TEST(gate_lock_is_exclusive);
     RUN_TEST(gate_freshness_roundtrip);
     RUN_TEST(watcher_detects_new_file);

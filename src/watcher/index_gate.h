@@ -55,4 +55,10 @@ void cbm_index_gate_commit(cbm_index_gate_t *g, const char *token);
 /* Release without recording (index failed or was skipped). NULL-safe. */
 void cbm_index_gate_release(cbm_index_gate_t *g);
 
+/* Forget the recorded state for a project. MUST be called whenever the cached
+ * DB is deleted: the token describes the repo, not the cache, so a surviving
+ * state file would still read "fresh" against a DB that no longer exists and
+ * every session would skip re-indexing it. NULL-safe. */
+void cbm_index_gate_forget(const char *project_name);
+
 #endif /* CBM_INDEX_GATE_H */

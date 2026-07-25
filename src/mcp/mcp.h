@@ -122,11 +122,16 @@ char *cbm_mcp_handle_tool(cbm_mcp_server_t *srv, const char *tool_name, const ch
  * crash/hang-isolating runner used by handle_index_repository), so the child
  * returns 100% of its RSS to the OS on exit instead of ratcheting the long-lived
  * parent. Builds {"repo_path": root_path} internally. Returns the worker's
- * response string (caller frees) on success, or NULL to signal the caller must
- * degrade to the in-process path (kill switch set, spawn failure, or the process
- * is not a supervisor host). This is the shared entry the watcher re-index
- * (main.c) and the session auto-index (mcp.c) route through. */
-char *cbm_mcp_index_run_supervised_path(const char *root_path);
+ * response string (caller frees), or NULL to signal the caller must degrade to
+ * the in-process path (kill switch set, spawn failure, or the process is not a
+ * supervisor host). This is the shared entry the watcher re-index (main.c) and
+ * the session auto-index (mcp.c) route through.
+ *
+ * A NON-NULL return does NOT mean the index succeeded: a crashed or hung worker
+ * yields an isError envelope. When ok is non-NULL it receives true only if the
+ * DB was actually written. Anything that records an indexed state must gate on
+ * ok — persisting a marker for a failed run makes peers skip it permanently. */
+char *cbm_mcp_index_run_supervised_path(const char *root_path, bool *ok);
 
 /* ── Idle store eviction ──────────────────────────────────────── */
 
